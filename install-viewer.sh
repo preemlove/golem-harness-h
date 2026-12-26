@@ -23,6 +23,49 @@ cd "$(dirname "$0")"
 
 TARBALL="release-assets/viewer-1.21.11-bundles.tar.gz"
 DEST="node_modules/prismarine-viewer"
+TMP=""
+
+cleanup() {
+  if [ -n "$TMP" ] && [ -d "$TMP" ]; then
+    rm -rf "$TMP"
+  fi
+}
+trap cleanup EXIT
+
+verify_sha256() {
+  local file="$1"
+  local expected="${VIEWER_BUNDLE_SHA256:-}"
+
+  if [ -z "$expected" ]; then
+    echo "!! VIEWER_BUNDLE_SHA256 is required when downloading via VIEWER_BUNDLE_URL." >&2
+    return 1
+  fi
+
+  expected="$(printf '%s' "$expected" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if ! [[ "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "!! VIEWER_BUNDLE_SHA256 must be a 64-character hex SHA-256 digest." >&2
+    return 1
+  fi
+
+  local actual=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | awk '{print tolower($1)}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual="$(openssl dgst -sha256 "$file" | awk '{print tolower($NF)}')"
+  else
+    echo "!! No SHA-256 tool (sha256sum, shasum, or openssl) found to verify download." >&2
+    return 1
+  fi
+
+  if [ "$actual" != "$expected" ]; then
+    echo "!! SHA-256 mismatch for $file (expected $expected, got $actual)." >&2
+    return 1
+  fi
+
+  echo "verified SHA-256: $actual"
+}
 
 if [ ! -d "$DEST" ]; then
   echo "!! $DEST not found — run npm install first." >&2
@@ -38,9 +81,21 @@ if [ ! -f "$TARBALL" ]; then
     echo "   into release-assets/ and re-run." >&2
     exit 1
   fi
+  case "$URL" in
+    https://*|http://*) ;;
+    *)
+      echo "!! VIEWER_BUNDLE_URL must use http:// or https://." >&2
+      exit 1
+      ;;
+  esac
   mkdir -p release-assets
   echo "fetching viewer bundles from $URL ..."
-  curl -L -o "$TARBALL" "$URL"
+  curl -fsSL "$URL" -o "$TARBALL.tmp"
+  if ! verify_sha256 "$TARBALL.tmp"; then
+    rm -f "$TARBALL.tmp"
+    exit 1
+  fi
+  mv "$TARBALL.tmp" "$TARBALL"
 fi
 
 TMP="$(mktemp -d)"
@@ -62,7 +117,6 @@ if [ -d "$TMP/viewer-lib-src" ]; then
   cp "$TMP/viewer-lib-src/entities.json" "$DEST/viewer/lib/entity/entities.json"
   cp "$TMP/viewer-lib-src/index.js"      "$DEST/lib/index.js"
 fi
-rm -rf "$TMP"
 
 echo "viewer bundles installed — the camera tells the truth on 1.21.11."
 echo "(stock bundles kept as *.stock; restore them by copying back if needed)"
