@@ -14,11 +14,11 @@
 // we compensate exactly: feed origin' = origin − p + Rᵀ·p (renderer then produces R·(v−p)+p).
 // R = Rx·Ry·Rz built from NEGATED degrees, verified numerically against THREE.Euler 'XYZ'.
 //
-// Usage: node tools/entity-registry/convert.js   (from the repo root or anywhere)
+// Usage: node tools/entity-registry/convert.js [out-dir]   (from the repo root or anywhere)
 // Reads:  tools/entity-registry/bedrock-samples/resource_pack/{models/entity,entity}
 //         node_modules/prismarine-viewer/viewer/lib/entity/entities.json   (the old registry)
 //         node_modules/prismarine-viewer/public/textures/1.21.1/           (texture truth)
-// Writes: tools/entity-registry/out/{converted.json, merged-entities.json, report.md}
+// Writes: <out-dir>/{converted.json, merged-entities.json, report.md} (defaults to ./out)
 
 const fs = require('fs')
 const path = require('path')
@@ -27,7 +27,38 @@ const ROOT = path.join(__dirname, '..', '..')
 const SAMPLES = path.join(__dirname, 'bedrock-samples', 'resource_pack')
 const OLD_REGISTRY = path.join(ROOT, 'node_modules', 'prismarine-viewer', 'viewer', 'lib', 'entity', 'entities.json')
 const TEX_ROOT = path.join(ROOT, 'node_modules', 'prismarine-viewer', 'public', 'textures', '1.21.1')
-const OUT = path.join(__dirname, 'out')
+const DEFAULT_OUT = path.join(__dirname, 'out')
+
+function resolveOutDir (rawArg) {
+  const resolved = path.resolve(process.cwd(), rawArg || DEFAULT_OUT)
+  const root = path.parse(resolved).root
+  if (!resolved || resolved === root) {
+    throw new Error(`refusing unsafe output directory: ${resolved}`)
+  }
+  const relFromRoot = path.relative(path.resolve(ROOT), resolved)
+  if (relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    throw new Error(`output directory escapes repository root (${path.resolve(ROOT)}): ${resolved}`)
+  }
+  return resolved
+}
+
+function safeLstat (targetPath) {
+  try {
+    return fs.lstatSync(targetPath)
+  } catch (e) {
+    if (e && (e.code === 'ENOENT' || e.code === 'ELOOP')) return null
+    throw e
+  }
+}
+
+function readJsonSafe (filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  } catch (e) {
+    console.warn(`[convert] skipping invalid/unreadable JSON ${filePath}: ${e.message}`)
+    return null
+  }
+}
 
 // bedrock name → java name, where they differ
 const NAME_MAP = {
@@ -91,17 +122,29 @@ function applyT (R, v) { // R is orthonormal: transpose = inverse
 function indexGeometries () {
   const index = {}
   const dir = path.join(SAMPLES, 'models', 'entity')
-  for (const f of fs.readdirSync(dir)) {
-    if (!f.endsWith('.json')) continue
-    let j
-    try { j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) } catch (e) { continue }
+  const dirStat = safeLstat(dir)
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    console.warn(`[convert] geometry directory missing or symlinked: ${dir}`)
+    return index
+  }
+  let entries = []
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch (e) {
+    console.warn(`[convert] failed reading geometry directory ${dir}: ${e.message}`)
+    return index
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile() || !entry.name.endsWith('.json')) continue
+    const j = readJsonSafe(path.join(dir, entry.name))
+    if (!j || typeof j !== 'object') continue
     if (j['minecraft:geometry']) {
       for (const g of j['minecraft:geometry']) {
         const d = g.description || {}
         if (!d.identifier) continue
         index[d.identifier] = {
           texturewidth: d.texture_width, textureheight: d.texture_height,
-          bones: g.bones || [], source: f
+          bones: g.bones || [], source: entry.name
         }
       }
     } else {
@@ -110,7 +153,7 @@ function indexGeometries () {
         const [id, parent] = key.split(':')
         index[id] = {
           texturewidth: j[key].texturewidth, textureheight: j[key].textureheight,
-          bones: j[key].bones || [], parent, source: f
+          bones: j[key].bones || [], parent, source: entry.name
         }
       }
     }
@@ -183,18 +226,30 @@ function convertBones (rawBones, flags) {
 
 // ---------------------------------------------------------------- texture validation
 function textureExists (texPath) { // registry paths look like 'textures/entity/allay/allay'
-  return fs.existsSync(path.join(TEX_ROOT, texPath.replace(/^textures\//, '')) + '.png')
+  const candidate = path.join(TEX_ROOT, texPath.replace(/^textures\//, '') + '.png')
+  const st = safeLstat(candidate)
+  return !!(st && !st.isSymbolicLink() && st.isFile())
 }
 let texIndex = null
 function findTextureByBasename (texPath) { // drift rescue: locate moved texture by basename
   if (!texIndex) {
     texIndex = {}
     const walk = (dir, rel) => {
-      for (const f of fs.readdirSync(dir)) {
-        const abs = path.join(dir, f)
-        if (fs.statSync(abs).isDirectory()) walk(abs, rel + '/' + f)
-        else if (f.endsWith('.png')) {
-          const base = f.replace(/\.png$/, '')
+      const st = safeLstat(dir)
+      if (!st || st.isSymbolicLink() || !st.isDirectory()) return
+      let entries = []
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch (e) {
+        console.warn(`[convert] failed walking texture dir ${dir}: ${e.message}`)
+        return
+      }
+      for (const entry of entries) {
+        if (entry.isSymbolicLink()) continue
+        const abs = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(abs, rel + '/' + entry.name)
+        else if (entry.isFile() && entry.name.endsWith('.png')) {
+          const base = entry.name.replace(/\.png$/, '')
           ;(texIndex[base] = texIndex[base] || []).push((rel + '/' + base).replace(/^\//, ''))
         }
       }
@@ -207,21 +262,51 @@ function findTextureByBasename (texPath) { // drift rescue: locate moved texture
   return hits.length === 1 ? hits[0] : null // still ambiguous → don't guess
 }
 
+function safeReaddirNames (dirPath) {
+  const st = safeLstat(dirPath)
+  if (!st || st.isSymbolicLink() || !st.isDirectory()) return []
+  try {
+    return fs.readdirSync(dirPath, { withFileTypes: true })
+      .filter(e => !e.isSymbolicLink())
+      .map(e => ({ name: e.name, isDir: e.isDirectory(), isFile: e.isFile() }))
+  } catch (e) {
+    console.warn(`[convert] failed reading directory ${dirPath}: ${e.message}`)
+    return []
+  }
+}
+
 // ---------------------------------------------------------------- main
 function main () {
+  const outDir = resolveOutDir(process.argv[2])
+  const outStat = safeLstat(outDir)
+  if (outStat && outStat.isSymbolicLink()) {
+    throw new Error(`refusing to write to symlinked output directory: ${outDir}`)
+  }
+
   const geoIndex = indexGeometries()
-  const oldRegistry = JSON.parse(fs.readFileSync(OLD_REGISTRY, 'utf8'))
+  const oldRegistry = readJsonSafe(OLD_REGISTRY)
+  if (!oldRegistry || typeof oldRegistry !== 'object') {
+    throw new Error(`failed to read old registry at ${OLD_REGISTRY}`)
+  }
+
   let javaNames = null
-  try { javaNames = new Set(Object.keys(require(path.join(ROOT, 'node_modules', 'minecraft-data'))('1.21.11').entitiesByName)) } catch (e) {}
+  try {
+    javaNames = new Set(Object.keys(require(path.join(ROOT, 'node_modules', 'minecraft-data'))('1.21.11').entitiesByName))
+  } catch (e) {}
 
   const converted = {}
   const report = { used: [], keptOld: [], added: [], skipped: [], texturePatched: [], unknownJava: [], noSource: [] }
 
   const entDir = path.join(SAMPLES, 'entity')
-  for (const f of fs.readdirSync(entDir).sort()) { // sorted: modern 'x.entity.json' before 'x.v1.0.entity.json'
-    if (!f.endsWith('.entity.json')) continue
-    let desc
-    try { desc = JSON.parse(fs.readFileSync(path.join(entDir, f), 'utf8'))['minecraft:client_entity'].description } catch (e) { continue }
+  const entFiles = safeReaddirNames(entDir)
+    .filter(e => e.isFile && e.name.endsWith('.entity.json'))
+    .map(e => e.name)
+    .sort() // sorted: modern 'x.entity.json' before 'x.v1.0.entity.json'
+
+  for (const f of entFiles) {
+    const parsed = readJsonSafe(path.join(entDir, f))
+    const desc = parsed && parsed['minecraft:client_entity'] && parsed['minecraft:client_entity'].description
+    if (!desc) continue
     const bedrockName = (desc.identifier || '').replace(/^minecraft:/, '')
     if (!bedrockName) continue
     const javaName = bedrockName in NAME_MAP ? NAME_MAP[bedrockName] : bedrockName
@@ -310,8 +395,10 @@ function main () {
   // copies must ride along in the backup tar); 4) report as unresolved.
   report.filledForward = []
   const numver = v => v.split('.').map(Number)
-  const texVersions = fs.readdirSync(path.join(TEX_ROOT, '..'))
-    .filter(d => d !== '1.21.1' && /^\d+(\.\d+)*$/.test(d) && fs.statSync(path.join(TEX_ROOT, '..', d)).isDirectory())
+  const texParent = path.join(TEX_ROOT, '..')
+  const texVersions = safeReaddirNames(texParent)
+    .filter(e => e.isDir && e.name !== '1.21.1' && /^\d+(\.\d+)*$/.test(e.name))
+    .map(e => e.name)
     .sort((a, b) => { const A = numver(a); const B = numver(b); for (let i = 0; i < 3; i++) { if ((A[i] || 0) !== (B[i] || 0)) return (B[i] || 0) - (A[i] || 0) } return 0 })
   for (const [name, entry] of Object.entries(merged)) {
     if (!entry.textures || !entry.geometry) continue
@@ -321,12 +408,20 @@ function main () {
       const fixed = findTextureByBasename(tp)
       if (fixed) { entry.textures[k] = fixed; report.texturePatched.push(name + ': ' + tp + ' → ' + fixed); continue }
       const rel = tp.replace(/^textures\//, '') + '.png'
-      const srcVer = texVersions.find(v => fs.existsSync(path.join(TEX_ROOT, '..', v, rel)))
+      const srcVer = texVersions.find(v => {
+        const srcFile = path.join(texParent, v, rel)
+        const st = safeLstat(srcFile)
+        return !!(st && !st.isSymbolicLink() && st.isFile())
+      })
       if (srcVer) {
         const dst = path.join(TEX_ROOT, rel)
-        fs.mkdirSync(path.dirname(dst), { recursive: true })
-        fs.copyFileSync(path.join(TEX_ROOT, '..', srcVer, rel), dst)
-        report.filledForward.push(rel + ' (from ' + srcVer + ') [' + name + ']')
+        try {
+          fs.mkdirSync(path.dirname(dst), { recursive: true })
+          fs.copyFileSync(path.join(texParent, srcVer, rel), dst)
+          report.filledForward.push(rel + ' (from ' + srcVer + ') [' + name + ']')
+        } catch (e) {
+          report.noSource.push(name + ': fill-forward failed (' + e.message + '): ' + tp)
+        }
       } else {
         report.noSource.push(name + ': texture unresolved anywhere: ' + tp)
       }
@@ -350,30 +445,39 @@ function main () {
     }
   }
 
-  fs.mkdirSync(OUT, { recursive: true })
-  fs.writeFileSync(path.join(OUT, 'converted.json'), JSON.stringify(converted, null, 1))
-  fs.writeFileSync(path.join(OUT, 'merged-entities.json'), JSON.stringify(merged, null, 1))
+  try {
+    fs.mkdirSync(outDir, { recursive: true })
+    fs.writeFileSync(path.join(outDir, 'converted.json'), JSON.stringify(converted, null, 1))
+    fs.writeFileSync(path.join(outDir, 'merged-entities.json'), JSON.stringify(merged, null, 1))
+    const md = []
+    md.push('# Entity registry conversion report — ' + new Date().toISOString().slice(0, 10))
+    md.push('\nOld registry: ' + Object.keys(oldRegistry).length + ' mobs. Merged: ' + Object.keys(merged).length + ' mobs.\n')
+    const section = (title, arr, fmt = x => x) => { md.push('## ' + title + ' (' + arr.length + ')\n'); for (const a of arr) md.push('- ' + fmt(a)); md.push('') }
+    section('Converted, replacing old entry', report.used)
+    section('New mobs added', report.added)
+    section('Kept old entry (no clean conversion)', report.keptOld)
+    section('Skipped (flagged, old kept if it existed)', report.skipped, s => s[0] + ' — ' + s[1])
+    section('Texture paths patched (drift rescue)', report.texturePatched)
+    section('Textures filled forward into 1.21.1 tree (add to backup tar!)', report.filledForward)
+    section('Bone-parent repairs (post-merge audit)', report.audit)
+    section('UNRESOLVED textures (will render untextured!)', report.noSource)
+    section('Bedrock entities with no java match (ignored)', report.unknownJava)
+    fs.writeFileSync(path.join(outDir, 'report.md'), md.join('\n'))
+  } catch (e) {
+    throw new Error(`failed writing output files to ${outDir}: ${e.message}`)
+  }
 
-  const md = []
-  md.push('# Entity registry conversion report — ' + new Date().toISOString().slice(0, 10))
-  md.push('\nOld registry: ' + Object.keys(oldRegistry).length + ' mobs. Merged: ' + Object.keys(merged).length + ' mobs.\n')
-  const section = (title, arr, fmt = x => x) => { md.push('## ' + title + ' (' + arr.length + ')\n'); for (const a of arr) md.push('- ' + fmt(a)); md.push('') }
-  section('Converted, replacing old entry', report.used)
-  section('New mobs added', report.added)
-  section('Kept old entry (no clean conversion)', report.keptOld)
-  section('Skipped (flagged, old kept if it existed)', report.skipped, s => s[0] + ' — ' + s[1])
-  section('Texture paths patched (drift rescue)', report.texturePatched)
-  section('Textures filled forward into 1.21.1 tree (add to backup tar!)', report.filledForward)
-  section('Bone-parent repairs (post-merge audit)', report.audit)
-  section('UNRESOLVED textures (will render untextured!)', report.noSource)
-  section('Bedrock entities with no java match (ignored)', report.unknownJava)
-  fs.writeFileSync(path.join(OUT, 'report.md'), md.join('\n'))
   console.log('merged: ' + Object.keys(merged).length + ' mobs (' + report.used.length + ' modernized, ' +
     report.added.length + ' added, ' + report.keptOld.length + ' kept old, ' + report.skipped.length + ' skipped)')
-  console.log('report: ' + path.join(OUT, 'report.md'))
+  console.log('report: ' + path.join(outDir, 'report.md'))
   for (const key of ['allay', 'warden', 'camel', 'sniffer', 'breeze', 'frog', 'glow_squid', 'armadillo', 'vex', 'evoker']) {
     console.log('  ' + key + ': ' + (report.added.find(a => a.startsWith(key)) ? 'ADDED' : report.used.find(a => a.startsWith(key + ' ') || a === key) ? 'MODERNIZED' : merged[key] ? 'kept old' : 'MISSING'))
   }
 }
 
-main()
+try {
+  main()
+} catch (e) {
+  console.error('[convert] error:', e.message)
+  process.exit(1)
+}
