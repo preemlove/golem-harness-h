@@ -62,7 +62,7 @@ elif [ "$HAS_EXPORTED_MC_USER" -eq 1 ] && [ -n "$EXPORTED_MC_USER" ]; then
 elif [ -n "${MC_USER:-}" ]; then
   NAME="$MC_USER"
 else
-  NAME="Claude"
+  NAME="Gemma"
 fi
 
 stop_tracked_bot() {
