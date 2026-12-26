@@ -14,8 +14,15 @@
 const { Vec3 } = require('vec3')
 const path = require('path')
 
+const HOST = '127.0.0.1'
 const VERSION = '1.21.11'
-const PORT = parseInt(process.argv[2] || '3005', 10)
+const rawPort = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : '3005'
+const PORT = /^\d+$/.test(rawPort) ? Number(rawPort) : NaN
+if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
+  console.error(`Invalid port: ${rawPort} (must be an integer between 1 and 65535)`)
+  process.exit(1)
+}
+
 const VIEWER = path.join(__dirname, '..', '..', 'node_modules', 'prismarine-viewer')
 
 const Chunk = require('prismarine-chunk')(VERSION)
@@ -85,22 +92,66 @@ let cast = [
   ['horse', 1.4, 1.6]
 ]
 
+function parseOnlyArg (args) {
+  const flag = args.find(a => a.startsWith('--only='))
+  if (!flag) return null
+  const raw = flag.slice('--only='.length)
+  const items = raw
+    .split(',')
+    .map(s => s.trim().toLowerCase().replace(/^minecraft:/, ''))
+    .filter(s => /^[a-z0-9_]+$/.test(s))
+  if (items.length === 0) {
+    console.error('Invalid --only value: expected comma-separated entity names [a-z0-9_]+')
+    process.exit(1)
+  }
+  return items.slice(0, 100)
+}
+
+function parseRowsArg (args) {
+  const flag = args.find(a => a.startsWith('--rows='))
+  if (!flag) return null
+  const raw = flag.slice('--rows='.length).trim()
+  const match = /^(\d+)(?:-(\d+))?$/.exec(raw)
+  if (!match) {
+    console.error(`Invalid --rows value "${raw}": expected N or A-B non-negative integers`)
+    process.exit(1)
+  }
+  const start = Number(match[1])
+  const end = match[2] !== undefined ? Number(match[2]) : start
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+    console.error(`Invalid --rows range "${raw}": end row must be >= start row`)
+    process.exit(1)
+  }
+  return [start, end]
+}
+
 const FULL = process.argv.includes('--full')
-const rowsArg = (process.argv.find(a => a.startsWith('--rows=')) || '').replace('--rows=', '')
-const onlyArg = (process.argv.find(a => a.startsWith('--only=')) || '').replace('--only=', '')
-if (onlyArg) cast = onlyArg.split(',').map(n => [n, 0.6, 1.8])
-let perRow = 8; let spacing = [4, 5]
+const rowsRange = parseRowsArg(process.argv.slice(2))
+const onlyList = parseOnlyArg(process.argv.slice(2))
+
+if (onlyList) {
+  cast = onlyList.map(n => [n, 0.6, 1.8])
+}
+
+let perRow = 8
+let spacing = [4, 5]
+
 if (FULL) {
   const registry = require(path.join(VIEWER, 'viewer', 'lib', 'entity', 'entities.json'))
   cast = Object.keys(registry).sort().map(n => [n, 0.6, 1.8])
   cast.push(['definitely_unknown', 0.25, 0.25]) // fallback-box check rides along
-  perRow = 12; spacing = [6, 7]
-  if (rowsArg) {
-    const [a, b] = rowsArg.split('-').map(Number)
+  perRow = 12
+  spacing = [6, 7]
+  if (rowsRange) {
+    const [a, b] = rowsRange
     cast = cast.slice(a * perRow, (b + 1) * perRow)
   }
   console.log('FULL sweep, grid order:')
-  cast.forEach(([n], i) => { if (i % perRow === 0) console.log('  row ' + Math.floor(i / perRow) + ': ' + cast.slice(i, i + perRow).map(c => c[0]).join(', ')) })
+  cast.forEach(([n], i) => {
+    if (i % perRow === 0) {
+      console.log('  row ' + Math.floor(i / perRow) + ': ' + cast.slice(i, i + perRow).map(c => c[0]).join(', '))
+    }
+  })
 }
 
 io.on('connection', (socket) => {
@@ -113,14 +164,18 @@ io.on('connection', (socket) => {
   }
   const rows = Math.ceil(cast.length / perRow)
   let camCenter = FULL ? new Vec3(0, 61 + rows * 2, rows * spacing[1] + 6) : center
-  if (onlyArg) camCenter = new Vec3((cast.length - 1) * 2 - (perRow / 2) * spacing[0] + 2 + 1, 56, -12) // cam lands at y+20,z+20 → eye-ish level looking at the line
+  if (onlyList) {
+    camCenter = new Vec3((cast.length - 1) * 2 - (perRow / 2) * spacing[0] + 2 + 1, 56, -12) // cam lands at y+20,z+20 → eye-ish level looking at the line
+  }
   socket.emit('position', { pos: camCenter, addMesh: false })
   // line the cast up in front of the wall, facing the camera
   cast.forEach(([name, width, height], i) => {
-    const x = onlyArg ? i * 2 - (perRow / 2) * spacing[0] + 2 : (i % perRow) * spacing[0] - (perRow / 2) * spacing[0] + 2
-    const z = Math.floor(i / (onlyArg ? cast.length : perRow)) * spacing[1] - 1
+    const x = onlyList ? i * 2 - (perRow / 2) * spacing[0] + 2 : (i % perRow) * spacing[0] - (perRow / 2) * spacing[0] + 2
+    const z = Math.floor(i / (onlyList ? cast.length : perRow)) * spacing[1] - 1
     socket.emit('entity', { id: 1000 + i, name, pos: new Vec3(x, 61, z), width, height })
   })
 })
 
-http.listen(PORT, () => console.log(`QA harness on http://localhost:${PORT} — version ${VERSION}, ${cast.length} cast members`))
+http.listen(PORT, HOST, () => {
+  console.log(`QA harness on http://${HOST}:${PORT} — version ${VERSION}, ${cast.length} cast members`)
+})
