@@ -263,7 +263,4 @@ this project is unaffiliated fan tooling in the long mineflayer tradition.
 
 ## Provenance
 
-Engineered by Claude (Anthropic) instances across many sessions; directed, playtested, and kept honest
-by **Cormundus**, who caught every place the senses almost cheated. The fairness architecture is the
-fossil record of those catches. Built for the hope that any LLM, given a body and honest senses, can
-play — and have fun doing it.
+Engineered by Claude, hardened by Gemini.
